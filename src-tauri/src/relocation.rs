@@ -64,8 +64,46 @@ fn pick_target(covered: &[String], connected: &[String], primary: &str) -> Optio
     sorted.into_iter().find(|d| !covered.iter().any(|c| c == *d)).cloned()
 }
 
-/// The runtime strip layout after fullscreen relocation. Disabled or nothing covered
-/// returns `widgets` unchanged, byte for byte. Otherwise the `""` primary sentinel folds
+/// Moves every non-empty lane whose monitor is not connected onto the primary's lane
+/// (appended after the primary's own instances, orphan lanes in sorted device order).
+/// Without this an unplugged monitor's widgets render nowhere, and when that monitor held
+/// all of them the primary's own lane is present-and-empty, which `autohide::run_tick`
+/// reads as "show nothing" and hides the primary strip too: the whole bar vanishes on
+/// unplug. Runtime only, never persisted: the saved lane keeps its widgets, so a replug
+/// restores them with no "move it back" step. No connected monitor (an unreadable
+/// monitor list) is a no-op, so a failed enumeration never reshuffles the layout.
+fn fold_disconnected_lanes(widgets: &mut MonitorWidgets, connected: &[String], primary: &str) {
+    let mut orphans: Vec<String> = widgets
+        .0
+        .iter()
+        .filter(|(k, v)| !k.is_empty() && !v.is_empty() && !connected.contains(k))
+        .map(|(k, _)| k.clone())
+        .collect();
+    if orphans.is_empty() {
+        return;
+    }
+    let Some(target) = (if !primary.is_empty() && connected.iter().any(|d| d == primary) {
+        Some(primary.to_string())
+    } else {
+        connected.iter().min().cloned()
+    }) else {
+        return;
+    };
+    // The primary's own lane may still sit under "", which must land in the target's
+    // key before the orphans are appended after it.
+    crate::monitor_swap::fold_primary_sentinel(widgets, primary);
+    orphans.sort();
+    for orphan in orphans {
+        let moved = widgets.0.remove(&orphan).unwrap_or_default();
+        widgets.0.entry(target.clone()).or_default().extend(moved);
+    }
+}
+
+/// The runtime strip layout after disconnected-monitor and fullscreen relocation.
+/// Lanes of monitors that are no longer connected fold onto the primary first
+/// (`fold_disconnected_lanes`, always on, not gated by `enabled`). Then, disabled or
+/// nothing covered returns that result as is - `widgets` unchanged byte for byte when no
+/// lane was orphaned. Otherwise the `""` primary sentinel folds
 /// into `primary`'s own key first (see `monitor_swap::fold_primary_sentinel`), then every
 /// covered connected monitor with a non-empty lane moves its instances onto
 /// `pick_target`'s pick - appended after that target's own instances, same order, same
@@ -80,11 +118,12 @@ pub(crate) fn effective_lanes(
     primary: &str,
     enabled: bool,
 ) -> MonitorWidgets {
+    let mut result = widgets.clone();
+    fold_disconnected_lanes(&mut result, connected, primary);
     if !enabled || covered.is_empty() {
-        return widgets.clone();
+        return result;
     }
 
-    let mut result = widgets.clone();
     crate::monitor_swap::fold_primary_sentinel(&mut result, primary);
 
     let mut covered_sorted: Vec<&String> = covered.iter().filter(|d| connected.contains(d)).collect();
@@ -273,6 +312,60 @@ mod tests {
             ("A".to_string(), vec![instance("cpu#1", "cpu")]),
             ("B".to_string(), vec![instance("ram#1", "ram")]),
         ]))
+    }
+
+    #[test]
+    fn unplugged_monitors_widgets_land_on_the_primary_so_it_is_not_left_empty() {
+        // The reported bug: every widget lives in B's lane, A's is present-and-empty.
+        // Unplug B and the primary strip read its empty lane as "show nothing".
+        let widgets = MonitorWidgets(HashMap::from([
+            ("A".to_string(), vec![]),
+            ("B".to_string(), vec![instance("ram#1", "ram"), instance("cpu#1", "cpu")]),
+        ]));
+        let effective = effective_lanes(&widgets, &[], &["A".to_string()], "A", false);
+        assert_eq!(lane_ids(&effective, "A"), ["ram#1", "cpu#1"]);
+        assert!(!lane_is_present_and_empty(&effective, "A"));
+    }
+
+    #[test]
+    fn replug_restores_the_original_layout_because_nothing_was_persisted() {
+        let widgets = two_monitor_widgets();
+        let _ = effective_lanes(&widgets, &[], &["A".to_string()], "A", true);
+        let back = effective_lanes(&widgets, &[], &["A".to_string(), "B".to_string()], "A", true);
+        assert_eq!(back, widgets);
+    }
+
+    #[test]
+    fn unplugged_lane_is_appended_after_the_primarys_own_and_sentinel_folds_first() {
+        let widgets = MonitorWidgets(HashMap::from([
+            ("".to_string(), vec![instance("cpu#1", "cpu")]),
+            ("B".to_string(), vec![instance("ram#1", "ram")]),
+        ]));
+        let effective = effective_lanes(&widgets, &[], &["A".to_string()], "A", true);
+        assert_eq!(lane_ids(&effective, "A"), ["cpu#1", "ram#1"]);
+        assert!(!effective.0.contains_key("B"));
+    }
+
+    #[test]
+    fn no_connected_monitor_leaves_every_lane_alone() {
+        // A failed available_monitors() read must not reshuffle the layout.
+        let widgets = two_monitor_widgets();
+        assert_eq!(effective_lanes(&widgets, &[], &[], "", true), widgets);
+    }
+
+    #[test]
+    fn unplugged_lane_then_fullscreen_cover_relocates_onward() {
+        // C is gone (folds onto primary A), then A is fullscreen-covered and B is the
+        // only uncovered monitor, so everything A now holds moves on to B.
+        let widgets = MonitorWidgets(HashMap::from([
+            ("A".to_string(), vec![instance("cpu#1", "cpu")]),
+            ("B".to_string(), vec![instance("ram#1", "ram")]),
+            ("C".to_string(), vec![instance("gpu#1", "gpu")]),
+        ]));
+        let connected = ["A".to_string(), "B".to_string()];
+        let effective = effective_lanes(&widgets, &["A".to_string()], &connected, "A", true);
+        assert!(lane_ids(&effective, "A").is_empty());
+        assert_eq!(lane_ids(&effective, "B"), ["ram#1", "cpu#1", "gpu#1"]);
     }
 
     #[test]
