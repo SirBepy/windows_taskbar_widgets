@@ -82,11 +82,9 @@ fn fold_disconnected_lanes(widgets: &mut MonitorWidgets, connected: &[String], p
     if orphans.is_empty() {
         return;
     }
-    let Some(target) = (if !primary.is_empty() && connected.iter().any(|d| d == primary) {
-        Some(primary.to_string())
-    } else {
-        connected.iter().min().cloned()
-    }) else {
+    // Nothing is covered here, so pick_target is just "primary if connected, else the
+    // first connected in sorted order".
+    let Some(target) = pick_target(&[], connected, primary) else {
         return;
     };
     // The primary's own lane may still sit under "", which must land in the target's
